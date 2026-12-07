@@ -28,6 +28,9 @@ class _TiptapTextInput with TextInputClient, DeltaTextInputClient {
   Offset? _floatingOrigin;
   ({m.Node doc, String text, int nativeOffset, int head})? _floatingStart;
   Timer? _floatingSelectionExpiry;
+  bool _floatingSelectsRange = false;
+  int? _floatingRangeAnchor;
+  ({int head, SelectionRect rect})? _floatingBoundary;
   bool get _floatingSelectionActive =>
       _floatingOrigin != null && _floatingStart != null;
   TiptapController get controller => owner.widget.controller;
@@ -78,7 +81,6 @@ class _TiptapTextInput with TextInputClient, DeltaTextInputClient {
   }
 
   void close({bool commit = true}) {
-    _floatingOrigin = null;
     _clearFloatingSelection();
     if (commit) finishComposition();
     _connection?.close();
@@ -90,6 +92,7 @@ class _TiptapTextInput with TextInputClient, DeltaTextInputClient {
   }
 
   void cancelComposition() {
+    _clearFloatingSelection();
     _composition = null;
     _freshComposition = false;
     _window = null;
@@ -127,7 +130,7 @@ class _TiptapTextInput with TextInputClient, DeltaTextInputClient {
   }
 
   void synchronize() {
-    // Keep the native selection and its geometry anchored until the drag ends.
+    // Keep the native editing window stable until the drag ends.
     if (_applying || _floatingSelectionActive) return;
     final state = controller.state,
         selection = state.selection,
@@ -306,7 +309,6 @@ class _TiptapTextInput with TextInputClient, DeltaTextInputClient {
     try {
       for (var i = 0; i < textEditingDeltas.length; i++) {
         final delta = textEditingDeltas[i];
-        if (fromPlatform && _isStaleFloatingSelection(delta)) continue;
         if (fromPlatform &&
             delta.oldText == _nativeValue?.text &&
             _nativeWindow != null &&
@@ -315,6 +317,13 @@ class _TiptapTextInput with TextInputClient, DeltaTextInputClient {
           // framework has already sent a newly centred window to the engine.
           _value = _nativeValue!;
           _window = _nativeWindow;
+        }
+        final backspace = _selectsBackspace(
+          delta,
+          textEditingDeltas.elementAtOrNull(i + 1),
+        );
+        if (fromPlatform && _ignoreFloatingDelta(delta, backspace: backspace)) {
+          continue;
         }
         final nativeNext = delta.apply(TextEditingValue(text: delta.oldText));
         if (fromPlatform) _platformValue = nativeNext;
@@ -363,16 +372,7 @@ class _TiptapTextInput with TextInputClient, DeltaTextInputClient {
                 : TextRange.empty,
           );
         }
-        _process(
-          next,
-          from,
-          to,
-          text,
-          backspace: _selectsBackspace(
-            delta,
-            textEditingDeltas.elementAtOrNull(i + 1),
-          ),
-        );
+        _process(next, from, to, text, backspace: backspace);
         _nativeValue = fromPlatform ? nativeNext : null;
         _nativeDocument = fromPlatform ? controller.state.doc : null;
         _nativeWindow =
@@ -423,18 +423,18 @@ class _TiptapTextInput with TextInputClient, DeltaTextInputClient {
     bool backspace = false,
   }) {
     var window = _window!;
-    if (from == null && !backspace && next.selection.baseOffset == 0) {
-      _selectedToInBatch = next.selection.extentOffset;
-    }
-    // Android's select-all spans the editable, sentinel included.
     if (from == null &&
         !backspace &&
-        next.selection.baseOffset == 0 &&
-        next.selection.extentOffset == next.text.length) {
-      finishComposition();
-      controller.exec('selectAll');
-      _value = next;
-      return;
+        !_floatingSelectsRange &&
+        next.selection.baseOffset == 0) {
+      _selectedToInBatch = next.selection.extentOffset;
+      // Android's select-all spans the editable, sentinel included.
+      if (_selectedToInBatch == next.text.length) {
+        finishComposition();
+        controller.exec('selectAll');
+        _value = next;
+        return;
+      }
     }
     if (from == 0 &&
         to == _value.text.length &&
@@ -646,9 +646,12 @@ class _TiptapTextInput with TextInputClient, DeltaTextInputClient {
   }
 
   void updateGeometry() {
-    if (_floatingSelectionActive) return;
     final render = owner._render;
     if (!attached || render == null || !render.attached || !render.hasSize) {
+      return;
+    }
+    if (_floatingSelectionActive) {
+      _updateSelectionRects(render, _floatingStart!.head);
       return;
     }
     final style = owner.widget.style,
@@ -665,11 +668,7 @@ class _TiptapTextInput with TextInputClient, DeltaTextInputClient {
     _connection!.setComposingRect(
       rects.isEmpty ? caret : rects.reduce((a, b) => a.expandToInclude(b)),
     );
-    if (defaultTargetPlatform == TargetPlatform.iOS) {
-      _connection!.setSelectionRects([
-        SelectionRect(position: _value.selection.extentOffset, bounds: caret),
-      ]);
-    }
+    _updateSelectionRects(render, controller.state.selection.head);
     final node = controller.state.doc
         .resolve(controller.state.selection.head)
         .parent;
@@ -692,6 +691,28 @@ class _TiptapTextInput with TextInputClient, DeltaTextInputClient {
         textAlign: style.textAlign,
       ),
     );
+  }
+
+  void _updateSelectionRects(_RenderEditorViewport render, int head) {
+    if (defaultTargetPlatform != TargetPlatform.iOS) return;
+    final window = _window;
+    final rects =
+        window != null && !window.placeholder && _value.text.length > 1
+        ? render._selectionRectsForInput(window.start, _value.text)
+        : <SelectionRect>[];
+    if (rects.isEmpty) {
+      rects.add(
+        SelectionRect(
+          position: _value.selection.extentOffset,
+          bounds: render._caretForInput(head),
+        ),
+      );
+    }
+    if (_floatingBoundary case final boundary?) {
+      final rect = boundary.rect;
+      rects.insert(rect.position == 0 ? 0 : rects.length, rect);
+    }
+    _connection!.setSelectionRects(rects);
   }
 
   @override
@@ -717,29 +738,64 @@ class _TiptapTextInput with TextInputClient, DeltaTextInputClient {
   void _clearFloatingSelection() {
     _floatingSelectionExpiry?.cancel();
     _floatingSelectionExpiry = null;
+    _floatingOrigin = null;
     _floatingStart = null;
+    _floatingSelectsRange = false;
+    _floatingRangeAnchor = null;
+    _floatingBoundary = null;
   }
 
-  bool _isStaleFloatingSelection(TextEditingDelta delta) {
+  bool _ignoreFloatingDelta(TextEditingDelta delta, {required bool backspace}) {
     final start = _floatingStart;
     if (start == null) return false;
     final state = controller.state;
     if (delta is! TextEditingDeltaNonTextUpdate ||
+        backspace ||
         !identical(state.doc, start.doc) ||
         delta.oldText != start.text ||
-        !delta.selection.isCollapsed ||
-        delta.selection.extentOffset != start.nativeOffset ||
+        !delta.selection.isValid ||
         (delta.composing.isValid && !delta.composing.isCollapsed)) {
       _clearFloatingSelection();
       return false;
     }
-    return state.selection.empty && state.selection.head != start.head;
+    // The original IME window cannot describe the range outside its block.
+    if (_floatingRangeAnchor != null) return true;
+    if (_floatingOrigin != null) {
+      if (_floatingBoundary case final boundary?
+          when !delta.selection.isCollapsed) {
+        final range = delta.selection, offset = boundary.rect.position;
+        final start = _window!.start;
+        final anchor =
+            range.start == offset ||
+                range.end != offset && boundary.head < start
+            ? range.end
+            : range.start;
+        _floatingRangeAnchor = start + math.max(0, anchor - 1);
+        _floatingSelectsRange = true;
+        _floatingBoundary = null;
+        controller.setSelection(
+          m.TextSelection(_floatingRangeAnchor!, boundary.head),
+        );
+        return true;
+      }
+      // UIKit keeps sending floating offsets after a second finger begins a
+      // native range. Keep accepting native selection even at the anchor.
+      _floatingSelectsRange |= !delta.selection.isCollapsed;
+      return !_floatingSelectsRange;
+    }
+    if (delta.selection.isCollapsed &&
+        delta.selection.extentOffset == start.nativeOffset) {
+      return !state.selection.empty || state.selection.head != start.head;
+    }
+    _clearFloatingSelection();
+    return false;
   }
 
   @override
   void updateFloatingCursor(RawFloatingCursorPoint point) {
     if (point.state == FloatingCursorDragState.End) {
       _floatingOrigin = null;
+      _floatingBoundary = null;
       if (_floatingStart != null) {
         // UIKit can deliver the gesture's original selection after End.
         _floatingSelectionExpiry?.cancel();
@@ -771,14 +827,49 @@ class _TiptapTextInput with TextInputClient, DeltaTextInputClient {
         );
       }
     }
-    if (_floatingOrigin != null &&
-        point.state == FloatingCursorDragState.Update) {
-      owner._selectPosition(
-        geometry.positionForOffset(
-          _floatingOrigin! + (point.offset ?? Offset.zero),
-        ),
-      );
+    final origin = _floatingOrigin;
+    if (point.state != FloatingCursorDragState.Update || origin == null) return;
+    final target = origin + (point.offset ?? Offset.zero);
+    final position = geometry.positionForOffset(target);
+    if (!_floatingSelectsRange) {
+      if (_floatingSelectionActive) {
+        final start = _window!.start, end = start + _value.text.length - 1;
+        if (position < start || position > end) {
+          // A rectangle at the native window's edge allows UIKit to report
+          // a range when the first movement is straight out of the block.
+          final offset =
+              position < start ||
+                  _floatingStart!.nativeOffset == _value.text.length
+              ? 0
+              : _value.text.length;
+          _floatingBoundary = (
+            head: position,
+            rect: SelectionRect(
+              position: offset,
+              bounds: Rect.fromCenter(
+                center: target,
+                width: 1,
+                height: geometry.caretRect(position).height,
+              ),
+            ),
+          );
+        } else {
+          _floatingBoundary = null;
+        }
+      }
+      owner._selectPosition(position);
+      return;
     }
+    final current = controller.state.selection;
+    if (_floatingRangeAnchor == null) {
+      final start = _window!.start, end = start + _value.text.length - 1;
+      if (position >= start && position <= end) return;
+      // Once the drag leaves the IME window, extend from the fixed endpoint
+      // using document coordinates for the rest of the gesture.
+      _floatingRangeAnchor = position < start ? current.to : current.from;
+    }
+    final selection = m.TextSelection(_floatingRangeAnchor!, position);
+    if (selection != current) controller.setSelection(selection);
   }
 
   @override
@@ -792,7 +883,6 @@ class _TiptapTextInput with TextInputClient, DeltaTextInputClient {
 
   @override
   void connectionClosed() {
-    _floatingOrigin = null;
     _clearFloatingSelection();
     _connection = null;
     finishComposition();

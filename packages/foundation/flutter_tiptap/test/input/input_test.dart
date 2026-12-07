@@ -435,7 +435,12 @@ void main() {
                       )
                       .arguments
                   as List;
-          expect((rects.last as List)[4], expected.selection.extentOffset);
+          final offsets = rects.map((rect) => (rect as List)[4]);
+          expect(offsets, contains(1));
+          expect(
+            offsets,
+            everyElement(inInclusiveRange(1, expected.text.length - 1)),
+          );
         }
         if (change != 'block type') expect(ime.sent, contains(expected));
         final sent = ime.sent.length;

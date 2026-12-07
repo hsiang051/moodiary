@@ -1429,11 +1429,9 @@ void main() {
     );
   }
 
-  testWidgets('iOS floating cursor keeps moving despite stale IME selections', (
-    tester,
-  ) async {
-    final c = controller([paragraph('abcdefghijk')]);
-    final key = await mount(tester, c);
+  Future<void> Function(String, double, [double]) floatingCursor(
+    WidgetTester tester,
+  ) {
     final client =
         (tester.testTextInput.log
                         .lastWhere(
@@ -1443,20 +1441,28 @@ void main() {
                     as List)
                 .first
             as int;
-    Future<void> cursor(String state, double x) async {
+    return (String state, double x, [double y = 0]) async {
       await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
         SystemChannels.textInput.name,
         SystemChannels.textInput.codec.encodeMethodCall(
           MethodCall('TextInputClient.updateFloatingCursor', [
             client,
             'FloatingCursorDragState.$state',
-            {'X': x, 'Y': 0.0},
+            {'X': x, 'Y': y},
           ]),
         ),
         (_) {},
       );
       await tester.pump();
-    }
+    };
+  }
+
+  testWidgets('iOS floating cursor keeps moving despite stale IME selections', (
+    tester,
+  ) async {
+    final c = controller([paragraph('abcdefghijk')]);
+    final key = await mount(tester, c);
+    final cursor = floatingCursor(tester);
 
     Future<void> nativeCaret(int offset) async {
       key.currentState!.debugApplyDeltas([
@@ -1500,6 +1506,203 @@ void main() {
     await nativeCaret(start);
     expect(c.state.selection.head, start);
   }, variant: const TargetPlatformVariant({TargetPlatform.iOS}));
+
+  testWidgets(
+    'iOS two-finger trackpad preserves and extends the native range',
+    (tester) async {
+      final c = controller([
+        paragraph('甲😀乙 אב'),
+        paragraph('next'),
+      ], position: 7);
+      final key = await mount(tester, c);
+      final state = key.currentState!, cursor = floatingCursor(tester);
+      final rects =
+          tester.testTextInput.log
+                  .lastWhere(
+                    (call) => call.method == 'TextInput.setSelectionRects',
+                  )
+                  .arguments
+              as List;
+      expect(rects.map((rect) => (rect as List)[4]), [1, 2, 4, 5, 6, 7]);
+      expect((rects.first as List)[5], TextDirection.ltr.index);
+      expect((rects.last as List)[5], TextDirection.rtl.index);
+
+      final initial = state.debugInputValue;
+      Future<void> select(int base, int extent) async {
+        state.debugApplyDeltas([
+          TextEditingDeltaNonTextUpdate(
+            oldText: initial.text,
+            selection: TextSelection(baseOffset: base, extentOffset: extent),
+            composing: TextRange.empty,
+          ),
+        ]);
+        await tester.pump();
+      }
+
+      await cursor('start', 0);
+      await cursor('update', -35);
+      await select(7, 4);
+      await cursor('update', -65);
+      expect(c.state.selection, const ft.TextSelection(7, 4));
+
+      // Crossing the anchor can briefly collapse the native selection.
+      await select(7, 7);
+      await cursor('update', 20);
+      expect(c.state.selection, const ft.TextSelection(7));
+      await select(0, initial.text.length);
+      expect(c.state.selection, ft.TextSelection(1, initial.text.length));
+
+      await cursor('end', 0);
+      await select(7, 7);
+      expect(c.state.selection, ft.TextSelection(1, initial.text.length));
+      await tester.pump(const Duration(milliseconds: 250));
+    },
+    variant: const TargetPlatformVariant({TargetPlatform.iOS}),
+  );
+
+  testWidgets('iOS Pinyin and Backspace still apply after a floating drag', (
+    tester,
+  ) async {
+    final c = controller([paragraph('ab')], position: 3);
+    final key = await mount(tester, c);
+    final state = key.currentState!, cursor = floatingCursor(tester);
+    await cursor('start', 0);
+    await cursor('update', -25);
+    await delta(
+      tester,
+      key,
+      from: 3,
+      to: 3,
+      text: 'ni',
+      composing: const TextRange(start: 3, end: 5),
+    );
+    await cursor('update', -40);
+    expect(c.state.doc.textContent, 'abni');
+    expect(c.composing, const TextRange(start: 3, end: 5));
+    await cursor('end', 0);
+    await delta(tester, key, from: 3, to: 5, text: '你');
+    expect(c.state.doc.textContent, 'ab你');
+    expect(c.composing, TextRange.empty);
+
+    await iosBackspace(tester, state);
+    expect(c.state.doc.textContent, 'ab');
+  }, variant: const TargetPlatformVariant({TargetPlatform.iOS}));
+
+  testWidgets('iOS two-finger trackpad extends a selection across paragraphs', (
+    tester,
+  ) async {
+    final c = controller([
+      paragraph('alpha beta'),
+      paragraph('gamma delta'),
+    ], position: 6);
+    final key = await mount(tester, c);
+    final state = key.currentState!, cursor = floatingCursor(tester);
+    final geometry = state.geometry!;
+    final origin = geometry.caretRect(6).center;
+    final below = geometry.caretRect(16).center - origin;
+    final initial = state.debugInputValue;
+
+    Future<void> select(int base, int extent) async {
+      state.debugApplyDeltas([
+        TextEditingDeltaNonTextUpdate(
+          oldText: initial.text,
+          selection: TextSelection(baseOffset: base, extentOffset: extent),
+          composing: TextRange.empty,
+        ),
+      ]);
+      await tester.pump();
+    }
+
+    await cursor('start', 0);
+    await select(6, 9);
+    await cursor('update', below.dx, below.dy);
+    expect(c.state.selection, const ft.TextSelection(6, 16));
+
+    await select(6, 11); // UIKit can only report the original paragraph.
+    expect(c.state.selection, const ft.TextSelection(6, 16));
+    await cursor('update', 0);
+    expect(c.state.selection, const ft.TextSelection(6));
+    await cursor('update', below.dx, below.dy);
+    await cursor('end', 0);
+    await select(6, 11);
+    expect(c.state.selection, const ft.TextSelection(6, 16));
+    expect(state.debugInputValue.text, '\u200b\ufffc');
+    await delta(tester, key, text: 'X');
+    expect(c.state.doc.textContent, 'alphaXma delta');
+  }, variant: const TargetPlatformVariant({TargetPlatform.iOS}));
+
+  testWidgets('iOS two-finger trackpad keeps selections across wrapped lines', (
+    tester,
+  ) async {
+    final text = List.filled(36, 'word ').join();
+    final c = controller([paragraph(text)], position: 8);
+    final key = await mount(tester, c);
+    final state = key.currentState!, cursor = floatingCursor(tester);
+    final geometry = state.geometry!;
+    final offset =
+        geometry.caretRect(125).center - geometry.caretRect(8).center;
+    expect(offset.dy, greaterThan(0));
+
+    await cursor('start', 0);
+    state.debugApplyDeltas([
+      TextEditingDeltaNonTextUpdate(
+        oldText: state.debugInputValue.text,
+        selection: const TextSelection(baseOffset: 8, extentOffset: 125),
+        composing: TextRange.empty,
+      ),
+    ]);
+    await cursor('update', offset.dx, offset.dy);
+    await cursor('end', 0);
+    expect(c.state.selection, const ft.TextSelection(8, 125));
+    await tester.pump(const Duration(milliseconds: 250));
+  }, variant: const TargetPlatformVariant({TargetPlatform.iOS}));
+
+  testWidgets(
+    'iOS trackpad can begin a range by dragging straight across a paragraph boundary',
+    (tester) async {
+      final c = controller([
+        paragraph('alpha beta'),
+        paragraph('gamma delta'),
+      ], position: 16);
+      final key = await mount(tester, c);
+      final state = key.currentState!, cursor = floatingCursor(tester);
+      final geometry = state.geometry!;
+      final origin = geometry.caretRect(16).center;
+      final target = Offset(origin.dx, geometry.caretRect(4).center.dy);
+      final head = geometry.positionForOffset(target);
+      expect(head, lessThan(13));
+      final native = state.debugInputValue;
+
+      await cursor('start', 0);
+      await cursor('update', 0, target.dy - origin.dy);
+      expect(c.state.selection, ft.TextSelection(head));
+      final rects =
+          tester.testTextInput.log
+                  .lastWhere(
+                    (call) => call.method == 'TextInput.setSelectionRects',
+                  )
+                  .arguments
+              as List;
+      expect((rects.first as List)[4], 0);
+
+      state.debugApplyDeltas([
+        TextEditingDeltaNonTextUpdate(
+          oldText: native.text,
+          selection: TextSelection(
+            baseOffset: 0,
+            extentOffset: native.selection.extentOffset,
+          ),
+          composing: TextRange.empty,
+        ),
+      ]);
+      await cursor('end', 0);
+      expect(c.state.selection, ft.TextSelection(16, head));
+      expect(state.debugInputValue.text, '\u200b\ufffc');
+      await tester.pump(const Duration(milliseconds: 250));
+    },
+    variant: const TargetPlatformVariant({TargetPlatform.iOS}),
+  );
+
   testWidgets('composition owns arrows and deletion until the IME commits', (
     tester,
   ) async {

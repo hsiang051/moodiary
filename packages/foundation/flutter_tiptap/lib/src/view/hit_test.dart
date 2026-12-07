@@ -60,6 +60,48 @@ extension _ViewportHitTest on _RenderEditorViewport {
         Size(_style.caretWidth, (text.fontSize ?? 17) * (text.height ?? 1.5));
   }
 
+  List<SelectionRect> _selectionRectsForInput(int start, String text) {
+    final row = _indexForPosition(start);
+    if (row < _firstVisible || row >= _lastVisible) return [];
+    final rects = <SelectionRect>[];
+    for (final block in _contentBlocks(row)) {
+      if (!block.layout.hasText || !block.containsPosition(start)) continue;
+      final layout = block.layout, origin = block.textOrigin;
+      final clip = (Offset.zero & size).intersect(block.clip ?? block.rect);
+      final from = start - block.absolutePosition - 1;
+      var (index, top) = layout.chunkAt(from);
+      var offset = 1; // Skip the synthetic sentinel in the native buffer.
+      for (final grapheme in text.substring(1).characters) {
+        final position = offset;
+        offset += grapheme.length;
+        final local = from + position - 1;
+        while (index + 1 < layout.chunks.length &&
+            local >= layout.chunks[index].end) {
+          top += layout.chunks[index++].height;
+        }
+        final chunk = layout.chunks[index];
+        final glyph = chunk.paragraph?.getGlyphInfoAt(
+          chunk.paragraphOffset(local - chunk.start),
+        );
+        if (glyph == null) continue;
+        final rect = glyph.graphemeClusterLayoutBounds.shift(
+          origin + Offset(0, top),
+        );
+        if (rect.overlaps(clip)) {
+          rects.add(
+            SelectionRect(
+              position: position,
+              bounds: rect.intersect(clip),
+              direction: glyph.writingDirection,
+            ),
+          );
+        }
+      }
+      break;
+    }
+    return rects;
+  }
+
   Rect _visualCaretRect(int position) {
     if (_controller.state.selection is m.GapSelection ||
         _doc.rowCount == 0 ||
