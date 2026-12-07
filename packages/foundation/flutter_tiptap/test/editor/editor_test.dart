@@ -1507,6 +1507,222 @@ void main() {
     expect(c.state.selection.head, start);
   }, variant: const TargetPlatformVariant({TargetPlatform.iOS}));
 
+  testWidgets('iOS trackpad keeps the released caret in the same paragraph', (
+    tester,
+  ) async {
+    final c = controller([paragraph('abcdef')], position: 5);
+    final key = await mount(tester, c);
+    final state = key.currentState!, cursor = floatingCursor(tester);
+    final geometry = state.geometry!;
+    final offset = geometry.caretRect(3).center - geometry.caretRect(5).center;
+
+    Future<void> nativeCaret(int position) async {
+      state.debugApplyDeltas([
+        TextEditingDeltaNonTextUpdate(
+          oldText: state.debugInputValue.text,
+          selection: TextSelection.collapsed(offset: position),
+          composing: TextRange.empty,
+        ),
+      ]);
+      await tester.pump();
+    }
+
+    await nativeCaret(5);
+    await cursor('start', 0);
+    await cursor('update', offset.dx, offset.dy);
+    await cursor('end', 0);
+    expect(c.state.selection.head, 3);
+
+    await tester.pump(const Duration(milliseconds: 22));
+    await nativeCaret(2);
+    expect(c.state.selection.head, 3);
+    expect(state.debugInputValue.selection.extentOffset, 3);
+
+    await nativeCaret(3); // The IME acknowledges the released position.
+    await nativeCaret(4);
+    expect(c.state.selection.head, 4);
+  }, variant: const TargetPlatformVariant({TargetPlatform.iOS}));
+
+  for (final collapseFromIme in [true, false]) {
+    testWidgets('iOS trackpad keeps tracking after a selection collapses '
+        '(IME collapse: $collapseFromIme)', (tester) async {
+      final c = controller([
+        paragraph('abcdef'),
+        paragraph('hijklmn'),
+        paragraph('opqrstuvw'),
+      ]);
+      c.setSelection(const ft.TextSelection(23, 3));
+      final key = await mount(tester, c);
+      final state = key.currentState!, cursor = floatingCursor(tester);
+      final geometry = state.geometry!;
+      final origin = geometry.caretRect(3).center;
+
+      Future<void> moveTo(int position) async {
+        final offset = geometry.caretRect(position).center - origin;
+        await cursor('update', offset.dx, offset.dy);
+      }
+
+      Future<void> nativeCaret(int offset) async {
+        state.debugApplyDeltas([
+          TextEditingDeltaNonTextUpdate(
+            oldText: state.debugInputValue.text,
+            selection: TextSelection.collapsed(offset: offset),
+            composing: TextRange.empty,
+          ),
+        ]);
+        await tester.pump();
+      }
+
+      await cursor('start', 0);
+      expect(c.state.selection, const ft.TextSelection(23, 3));
+      if (collapseFromIme) {
+        await nativeCaret(1);
+      } else {
+        await moveTo(3);
+      }
+      expect(c.state.selection, const ft.TextSelection(3));
+      expect(state.debugInputValue.text, '\u200babcdef');
+
+      await moveTo(4);
+      await nativeCaret(7);
+      expect(c.state.selection.head, 4);
+      expect(state.debugInputValue.selection.extentOffset, 3);
+
+      await moveTo(10);
+      await cursor('end', 0);
+      expect(c.state.selection.head, 10);
+      expect(state.debugInputValue.text, '\u200bhijklmn');
+      expect(state.debugInputValue.selection.extentOffset, 2);
+
+      // The trace shows a late 8:8 for the destination window after End.
+      await tester.pump(const Duration(milliseconds: 61));
+      await nativeCaret(8);
+      expect(c.state.selection.head, 10);
+      await nativeCaret(2);
+      await nativeCaret(3);
+      expect(c.state.selection.head, 11);
+    }, variant: const TargetPlatformVariant({TargetPlatform.iOS}));
+  }
+
+  for (final cacheNativeWindow in [false, true]) {
+    testWidgets(
+      'iOS trackpad discards a late caret from the previous paragraph '
+      '(cached native window: $cacheNativeWindow)',
+      (tester) async {
+        final c = controller([
+          paragraph('abcdefgh'),
+          paragraph('ijklmnop'),
+          paragraph('qrstuvwx'),
+        ], position: 29);
+        final key = await mount(tester, c);
+        final state = key.currentState!, cursor = floatingCursor(tester);
+        final geometry = state.geometry!;
+        final source = state.debugInputValue;
+        final offset =
+            geometry.caretRect(7).center - geometry.caretRect(29).center;
+
+        Future<void> nativeCaret(String text, int position) async {
+          state.debugApplyDeltas([
+            TextEditingDeltaNonTextUpdate(
+              oldText: text,
+              selection: TextSelection.collapsed(offset: position),
+              composing: TextRange.empty,
+            ),
+          ]);
+          await tester.pump();
+        }
+
+        if (cacheNativeWindow) {
+          await nativeCaret(source.text, source.selection.extentOffset);
+        }
+        await cursor('start', 0);
+        await cursor('update', offset.dx, offset.dy);
+        await cursor('end', 0);
+        expect(c.state.selection, const ft.TextSelection(7));
+        final destination = state.debugInputValue;
+        expect(destination.text, isNot(source.text));
+
+        // UIKit sent the previous window's sentinel offset after End.
+        await tester.pump(const Duration(milliseconds: 23));
+        await nativeCaret(source.text, 0);
+        expect(c.state.selection, const ft.TextSelection(7));
+        expect(state.debugInputValue, destination);
+
+        await nativeCaret(destination.text, 8);
+        expect(c.state.selection, const ft.TextSelection(8));
+        await delta(tester, key, text: 'X');
+        expect(c.state.doc.child(0).textContent, 'abcdefgXh');
+      },
+      variant: const TargetPlatformVariant({TargetPlatform.iOS}),
+    );
+  }
+
+  for (final (start, end, staleOffset, cachedPosition) in [
+    (25, 5, 0, null),
+    (25, 5, 0, 15),
+    (5, 25, 9, 5),
+  ]) {
+    testWidgets('iOS trackpad keeps the caret across identical paragraphs '
+        '($start to $end, native cache at $cachedPosition)', (tester) async {
+      final c = controller([
+        paragraph('abcdefgh'),
+        paragraph('abcdefgh'),
+        paragraph('abcdefgh'),
+      ], position: cachedPosition ?? start);
+      final key = await mount(tester, c);
+      final state = key.currentState!, cursor = floatingCursor(tester);
+      final geometry = state.geometry!;
+      final offset =
+          geometry.caretRect(end).center - geometry.caretRect(start).center;
+
+      Future<void> nativeCaret(int position) async {
+        state.debugApplyDeltas([
+          TextEditingDeltaNonTextUpdate(
+            oldText: state.debugInputValue.text,
+            selection: TextSelection.collapsed(offset: position),
+            composing: TextRange.empty,
+          ),
+        ]);
+        await tester.pump();
+      }
+
+      if (cachedPosition != null) {
+        await nativeCaret(5);
+        c.setSelection(ft.TextSelection(start));
+        await tester.pump();
+      }
+      await cursor('start', 0);
+      await cursor('update', offset.dx, offset.dy);
+      await cursor('end', 0);
+      expect(c.state.selection.head, end);
+
+      await tester.pump(const Duration(milliseconds: 19));
+      final callCount = tester.testTextInput.log.length;
+      await nativeCaret(staleOffset);
+      expect(c.state.selection.head, end);
+      expect(state.debugInputValue.selection.extentOffset, 5);
+
+      // The keyboard types at its own caret until the editor sends it back.
+      var nativeOffset = staleOffset;
+      for (final call in tester.testTextInput.log.skip(callCount)) {
+        if (call.method == 'TextInput.setEditingState') {
+          final value = TextEditingValue.fromJSON(
+            Map<String, dynamic>.from(call.arguments as Map),
+          );
+          nativeOffset = value.selection.extentOffset;
+        }
+      }
+      await tester.pump(const Duration(milliseconds: 250));
+      await delta(tester, key, from: nativeOffset, to: nativeOffset, text: 'X');
+      expect(
+        [for (final block in c.state.doc.content) block.textContent],
+        end == 5
+            ? ['abcdXefgh', 'abcdefgh', 'abcdefgh']
+            : ['abcdefgh', 'abcdefgh', 'abcdXefgh'],
+      );
+    }, variant: const TargetPlatformVariant({TargetPlatform.iOS}));
+  }
+
   testWidgets(
     'iOS two-finger trackpad preserves and extends the native range',
     (tester) async {

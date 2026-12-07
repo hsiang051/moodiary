@@ -27,6 +27,8 @@ class _TiptapTextInput with TextInputClient, DeltaTextInputClient {
   m.Selection? _selectionAtBatchStart;
   Offset? _floatingOrigin;
   ({m.Node doc, String text, int nativeOffset, int head})? _floatingStart;
+  bool _floatingStartedWithSelection = false;
+  int? _floatingEndHead;
   Timer? _floatingSelectionExpiry;
   bool _floatingSelectsRange = false;
   int? _floatingRangeAnchor;
@@ -209,6 +211,9 @@ class _TiptapTextInput with TextInputClient, DeltaTextInputClient {
       _connection!.setEditingState(_value);
       _platformValue = _value;
     }
+    if (_floatingStartedWithSelection && _floatingOrigin != null) {
+      _startFloatingCaret(state);
+    }
   }
 
   // A collapsed composing range and TextRange.empty both mean no marked text.
@@ -309,6 +314,12 @@ class _TiptapTextInput with TextInputClient, DeltaTextInputClient {
     try {
       for (var i = 0; i < textEditingDeltas.length; i++) {
         final delta = textEditingDeltas[i];
+        if (fromPlatform && _isStaleFloatingCaret(delta)) {
+          // UIKit already moved its caret. Resend the editor's position even
+          // when it still matches the last state sent to the platform.
+          _platformValue = null;
+          continue;
+        }
         if (fromPlatform &&
             delta.oldText == _nativeValue?.text &&
             _nativeWindow != null &&
@@ -740,9 +751,65 @@ class _TiptapTextInput with TextInputClient, DeltaTextInputClient {
     _floatingSelectionExpiry = null;
     _floatingOrigin = null;
     _floatingStart = null;
+    _floatingStartedWithSelection = false;
+    _floatingEndHead = null;
     _floatingSelectsRange = false;
     _floatingRangeAnchor = null;
     _floatingBoundary = null;
+  }
+
+  void _startFloatingCaret(m.EditorState state) {
+    final window = _window, selection = state.selection;
+    if (window == null ||
+        window.placeholder ||
+        selection is! m.TextSelection ||
+        !selection.empty) {
+      return;
+    }
+    _discardAmbiguousFloatingNativeWindow();
+    _floatingStart = (
+      doc: state.doc,
+      text: _value.text,
+      nativeOffset: _value.selection.extentOffset,
+      head: selection.head,
+    );
+  }
+
+  void _discardAmbiguousFloatingNativeWindow() {
+    final nativeWindow = _nativeWindow;
+    // Identical text in another paragraph cannot identify the cached window.
+    if (nativeWindow != null &&
+        nativeWindow.start != _window?.start &&
+        _nativeValue?.text == _value.text) {
+      _nativeWindow = null;
+    }
+  }
+
+  bool _isStaleFloatingCaret(TextEditingDelta delta) {
+    final start = _floatingStart;
+    if (start == null ||
+        _floatingSelectionExpiry?.isActive != true ||
+        delta is! TextEditingDeltaNonTextUpdate ||
+        !delta.selection.isValid ||
+        !delta.selection.isCollapsed ||
+        (delta.composing.isValid && !delta.composing.isCollapsed) ||
+        !identical(controller.state.doc, start.doc)) {
+      return false;
+    }
+    final matchesStart = delta.oldText == start.text;
+    // An offset from the original window cannot address the destination.
+    if (delta.oldText != _value.text) {
+      return matchesStart;
+    }
+    // Identical text does not tell us which window UIKit used after End.
+    // A drag resumed from a selection can also receive a destination offset.
+    final head = _floatingEndHead;
+    return !_floatingSelectsRange &&
+        head != null &&
+        head != start.head &&
+        (matchesStart || _floatingStartedWithSelection) &&
+        controller.state.selection == m.TextSelection(head) &&
+        delta.selection.extentOffset != _value.selection.extentOffset;
   }
 
   bool _ignoreFloatingDelta(TextEditingDelta delta, {required bool backspace}) {
@@ -798,12 +865,14 @@ class _TiptapTextInput with TextInputClient, DeltaTextInputClient {
       _floatingBoundary = null;
       if (_floatingStart != null) {
         // UIKit can deliver the gesture's original selection after End.
+        _floatingEndHead = controller.state.selection.head;
         _floatingSelectionExpiry?.cancel();
         _floatingSelectionExpiry = Timer(
           const Duration(milliseconds: 250),
           _clearFloatingSelection,
         );
         synchronize();
+        _discardAmbiguousFloatingNativeWindow();
         owner._scheduleGeometry();
       }
       return;
@@ -816,15 +885,9 @@ class _TiptapTextInput with TextInputClient, DeltaTextInputClient {
       final state = controller.state;
       _floatingOrigin = geometry.caretRect(state.selection.head).center;
       if (defaultTargetPlatform == TargetPlatform.iOS &&
-          _window?.placeholder == false &&
-          state.selection is m.TextSelection &&
-          state.selection.empty) {
-        _floatingStart = (
-          doc: state.doc,
-          text: _value.text,
-          nativeOffset: _value.selection.extentOffset,
-          head: state.selection.head,
-        );
+          state.selection is m.TextSelection) {
+        _floatingStartedWithSelection = !state.selection.empty;
+        if (!_floatingStartedWithSelection) _startFloatingCaret(state);
       }
     }
     final origin = _floatingOrigin;
