@@ -1429,7 +1429,7 @@ void main() {
     );
   }
 
-  testWidgets('iOS floating cursor retains its final caret on end', (
+  testWidgets('iOS floating cursor keeps moving despite stale IME selections', (
     tester,
   ) async {
     final c = controller([paragraph('abcdefghijk')]);
@@ -1458,13 +1458,47 @@ void main() {
       await tester.pump();
     }
 
+    Future<void> nativeCaret(int offset) async {
+      key.currentState!.debugApplyDeltas([
+        TextEditingDeltaNonTextUpdate(
+          oldText: key.currentState!.debugInputValue.text,
+          selection: TextSelection.collapsed(offset: offset),
+          composing: TextRange.empty,
+        ),
+      ]);
+      await tester.pump();
+    }
+
+    final start = key.currentState!.debugInputValue.selection.extentOffset;
+    final initialRect = key.currentState!.debugCaret.rect!;
+    tester.testTextInput.log.clear();
     await cursor('start', 0);
     await cursor('update', 80);
     final position = c.state.selection.head;
-    expect(position, greaterThan(1));
+    expect(position, greaterThan(start));
+    await nativeCaret(start);
+    expect(c.state.selection.head, position);
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(
+      key.currentState!.debugCaret.rect!.left,
+      greaterThan(initialRect.left),
+    );
+    expect(
+      tester.testTextInput.log.where(
+        (call) => call.method == 'TextInput.setEditingState',
+      ),
+      isEmpty,
+    );
+
     await cursor('end', 0);
+    await tester.pump(const Duration(milliseconds: 70));
+    await nativeCaret(start);
     expect(c.state.selection.head, position);
     expect(key.currentState!.debugInputValue.selection.extentOffset, position);
+
+    await tester.pump(const Duration(milliseconds: 250));
+    await nativeCaret(start);
+    expect(c.state.selection.head, start);
   }, variant: const TargetPlatformVariant({TargetPlatform.iOS}));
   testWidgets('composition owns arrows and deletion until the IME commits', (
     tester,

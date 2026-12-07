@@ -26,6 +26,10 @@ class _TiptapTextInput with TextInputClient, DeltaTextInputClient {
   int? _selectedToInBatch;
   m.Selection? _selectionAtBatchStart;
   Offset? _floatingOrigin;
+  ({m.Node doc, String text, int nativeOffset, int head})? _floatingStart;
+  Timer? _floatingSelectionExpiry;
+  bool get _floatingSelectionActive =>
+      _floatingOrigin != null && _floatingStart != null;
   TiptapController get controller => owner.widget.controller;
   bool get attached => _connection?.attached == true;
   @override
@@ -74,6 +78,8 @@ class _TiptapTextInput with TextInputClient, DeltaTextInputClient {
   }
 
   void close({bool commit = true}) {
+    _floatingOrigin = null;
+    _clearFloatingSelection();
     if (commit) finishComposition();
     _connection?.close();
     _connection = null;
@@ -121,7 +127,8 @@ class _TiptapTextInput with TextInputClient, DeltaTextInputClient {
   }
 
   void synchronize() {
-    if (_applying) return;
+    // Keep the native selection and its geometry anchored until the drag ends.
+    if (_applying || _floatingSelectionActive) return;
     final state = controller.state,
         selection = state.selection,
         doc = state.doc;
@@ -299,6 +306,7 @@ class _TiptapTextInput with TextInputClient, DeltaTextInputClient {
     try {
       for (var i = 0; i < textEditingDeltas.length; i++) {
         final delta = textEditingDeltas[i];
+        if (fromPlatform && _isStaleFloatingSelection(delta)) continue;
         if (fromPlatform &&
             delta.oldText == _nativeValue?.text &&
             _nativeWindow != null &&
@@ -638,6 +646,7 @@ class _TiptapTextInput with TextInputClient, DeltaTextInputClient {
   }
 
   void updateGeometry() {
+    if (_floatingSelectionActive) return;
     final render = owner._render;
     if (!attached || render == null || !render.attached || !render.hasSize) {
       return;
@@ -704,15 +713,63 @@ class _TiptapTextInput with TextInputClient, DeltaTextInputClient {
 
   @override
   void performPrivateCommand(String action, Map<String, dynamic> data) {}
+
+  void _clearFloatingSelection() {
+    _floatingSelectionExpiry?.cancel();
+    _floatingSelectionExpiry = null;
+    _floatingStart = null;
+  }
+
+  bool _isStaleFloatingSelection(TextEditingDelta delta) {
+    final start = _floatingStart;
+    if (start == null) return false;
+    final state = controller.state;
+    if (delta is! TextEditingDeltaNonTextUpdate ||
+        !identical(state.doc, start.doc) ||
+        delta.oldText != start.text ||
+        !delta.selection.isCollapsed ||
+        delta.selection.extentOffset != start.nativeOffset ||
+        (delta.composing.isValid && !delta.composing.isCollapsed)) {
+      _clearFloatingSelection();
+      return false;
+    }
+    return state.selection.empty && state.selection.head != start.head;
+  }
+
   @override
   void updateFloatingCursor(RawFloatingCursorPoint point) {
+    if (point.state == FloatingCursorDragState.End) {
+      _floatingOrigin = null;
+      if (_floatingStart != null) {
+        // UIKit can deliver the gesture's original selection after End.
+        _floatingSelectionExpiry?.cancel();
+        _floatingSelectionExpiry = Timer(
+          const Duration(milliseconds: 250),
+          _clearFloatingSelection,
+        );
+        synchronize();
+        owner._scheduleGeometry();
+      }
+      return;
+    }
     final geometry = owner.geometry;
     if (geometry == null || owner.widget.readOnly) return;
     if (point.state == FloatingCursorDragState.Start) {
+      _clearFloatingSelection();
       finishComposition();
-      _floatingOrigin = geometry
-          .caretRect(controller.state.selection.head)
-          .center;
+      final state = controller.state;
+      _floatingOrigin = geometry.caretRect(state.selection.head).center;
+      if (defaultTargetPlatform == TargetPlatform.iOS &&
+          _window?.placeholder == false &&
+          state.selection is m.TextSelection &&
+          state.selection.empty) {
+        _floatingStart = (
+          doc: state.doc,
+          text: _value.text,
+          nativeOffset: _value.selection.extentOffset,
+          head: state.selection.head,
+        );
+      }
     }
     if (_floatingOrigin != null &&
         point.state == FloatingCursorDragState.Update) {
@@ -722,7 +779,6 @@ class _TiptapTextInput with TextInputClient, DeltaTextInputClient {
         ),
       );
     }
-    if (point.state == FloatingCursorDragState.End) _floatingOrigin = null;
   }
 
   @override
@@ -736,6 +792,8 @@ class _TiptapTextInput with TextInputClient, DeltaTextInputClient {
 
   @override
   void connectionClosed() {
+    _floatingOrigin = null;
+    _clearFloatingSelection();
     _connection = null;
     finishComposition();
   }
